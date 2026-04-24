@@ -1,112 +1,115 @@
 #!/usr/bin/env bash
 #
-# sed-dispatch — a compatibility shim that routes simple sed substitutions
-# to sd (https://github.com/chmln/sd), and falls back to /usr/bin/sed for
-# anything it can't handle safely.
+# sed-dispatch — a compatibility shim that routes *fully-literal* sed
+# substitutions to `sd -F` and falls back to /usr/bin/sed for everything
+# else.
 #
-# Safe fast-path (dispatched to sd):
-#   sed 's/PAT/REP/g' FILE          → cat FILE | sd 'PAT' 'REP'
-#   sed 's/PAT/REP/g'               → sd 'PAT' 'REP'    (stdin stream)
-#   sed -i 's/PAT/REP/g' FILE [FILE…]   → sd 'PAT' 'REP' FILE [FILE…]
-#   sed -i '' 's/PAT/REP/g' FILE [FILE…]  (BSD sed -i syntax)
-#   sed -E 's/PAT/REP/g' …          (-E/-r also supported; sd uses extended regex by default)
+# Why so narrow: sed defaults to BRE; sd uses Rust regex (ERE-like).
+# The regex dialects disagree on `+`, `\{…\}`, `\(…\)`, `\b`, character
+# classes, and more. Sed's replacement metacharacters (`&`, `\1`) have
+# different meanings in sd (`$0`, `$1`). Silently translating either is
+# a recipe for wrong-output-no-error. So the fast path is guarded
+# conservatively: both pattern and replacement must be metacharacter-free,
+# and only the simplest invocation shapes are accepted.
 #
-# Anything else falls through to /usr/bin/sed with the original arguments:
-#   multiple -e commands; addresses (/pat/d, 1,5s///); non-s commands (d,p,q,a,i,c,y,…);
-#   s/// without /g; flags other than {g,i}; delimiters other than /; hold-space ops;
-#   labels/branches; scripts with newlines; anything unparseable.
+# Fast path (dispatched to `sd -F`):
+#   sed 's/PAT/REP/g'                          (stdin stream → stdout)
+#   sed -i '' 's/PAT/REP/g' FILE [FILE…]       (BSD in-place, empty extension)
+#   sed -E 's/PAT/REP/g'                       (-E/-r no-op; -F mode ignores regex)
 #
-# Fallback behavior is conservative: when in doubt, exec real sed.
+# Stdout mode with a file argument falls back to real sed (file-open error
+# behavior differs). -i with any non-empty backup extension also falls back.
 #
-# Exit codes: mirrors whichever tool was invoked.
+# Constraints that must all hold or we fallback:
+#   - single script, form s/…/…/FLAGS, `/` delimiter only
+#   - FLAGS is exactly "g" (no /i, no /p, no /1 etc.)
+#   - PAT is non-empty
+#   - PAT contains no regex metacharacters: . * + ? ( ) [ ] { } | ^ $ \
+#   - PAT does not begin with '-' (prevents sd option injection; -- handles
+#     it too but this keeps intent explicit)
+#   - REP contains no sed metacharacters: & or any backslash sequence
+#   - Stdout mode accepts 0 or 1 files (multi-file stdout would need a
+#     pipeline; fallback avoids pipefail subtleties)
+#
+# Fallback exec's /usr/bin/sed with the exact original argv.
+#
+# Exit status: whichever tool was invoked.
 
-set -u
+set -eu -o pipefail
 
 REAL_SED="/usr/bin/sed"
-SD="$(command -v sd || true)"
+SD="$(command -v sd 2>/dev/null || true)"
 
-# If sd isn't on PATH at all, behave as plain sed.
+# If sd isn't available, behave as plain sed.
 if [ -z "$SD" ]; then
     exec "$REAL_SED" "$@"
 fi
 
-# --- parse args ---
-# Supported flags we will attempt to translate: -i, -i '' (BSD), -E, -r.
-# Anything else on the flags side means fallback.
-
+# ---- parse flags ----
 in_place=0
-# We accept either "-i" (GNU) or "-i" followed by "" (BSD). We don't care about
-# backup suffixes beyond "" — if the user wants a suffix, fallback.
-extended_regex=0
+# -E/-r are accepted but ignored (we force literal mode via sd -F anyway).
+saw_E=0
 script=""
 saw_script=0
-args_after_script=()
+files=()
 
-# Iterate args explicitly.
 i=1
 while [ $i -le $# ]; do
     arg="${!i}"
     case "$arg" in
         -i)
-            in_place=1
-            # BSD sed requires an extension argument; GNU sed treats "-i" alone as in-place.
-            # If the next arg is exactly "" (empty string), consume it (BSD-style no-suffix).
-            # If the next arg looks like a non-empty backup extension, fallback.
+            # On BSD sed (macOS), -i REQUIRES a backup-extension argument:
+            # -i '' means in-place-no-backup, -i .bak means write .bak backups.
+            # On GNU sed, -i ALONE means in-place-no-backup.
+            # Since we target macOS primarily and cannot safely distinguish
+            # platforms from argv alone, we always consume the next arg and
+            # only fast-path when that next arg is the empty string.
             next_i=$((i+1))
             if [ $next_i -le $# ]; then
                 next="${!next_i}"
                 if [ -z "$next" ]; then
-                    i=$next_i   # consume the empty ""
-                elif [[ "$next" =~ ^-.* ]] || [[ "$next" == s* ]] || [[ "$next" == "-e" ]]; then
-                    : # next is another flag or the script itself; don't consume
+                    in_place=1
+                    i=$next_i   # consume the empty extension
                 else
-                    # Looks like a backup-suffix string (e.g. ".bak"). Fallback.
+                    # Non-empty backup extension, or -E/-r that BSD would
+                    # treat as the extension: don't try. Hand to real sed.
                     exec "$REAL_SED" "$@"
                 fi
+            else
+                # -i with no following arg (GNU-style). Ambiguous on BSD; fallback.
+                exec "$REAL_SED" "$@"
             fi
             ;;
         -E|-r)
-            extended_regex=1
+            saw_E=1
             ;;
-        -e)
-            # Multiple -e or a script via -e: conservative fallback.
-            # (We could handle exactly one "-e s/…/…/g" case, but the gain is marginal
-            # and edge cases are numerous.)
-            exec "$REAL_SED" "$@"
-            ;;
-        -f)
-            # Script file — fallback.
-            exec "$REAL_SED" "$@"
-            ;;
-        -n|-s|-u|--posix|--sandbox|--debug|-l)
-            # Rare flags; don't try to handle them.
+        -e|-f|-n|-s|-u|--posix|--sandbox|--debug|-l)
             exec "$REAL_SED" "$@"
             ;;
         --)
-            # End of options. Next arg is the script.
             i=$((i+1))
             if [ $i -le $# ]; then
                 script="${!i}"
                 saw_script=1
                 i=$((i+1))
                 while [ $i -le $# ]; do
-                    args_after_script+=("${!i}")
+                    files+=("${!i}")
                     i=$((i+1))
                 done
             fi
             break
             ;;
         -*)
-            # Unknown flag. Fallback.
+            # Unknown flag → fallback. Also catches -i with a non-empty
+            # backup extension (it looks like another flag isn't consumed).
             exec "$REAL_SED" "$@"
             ;;
         *)
-            # First non-flag arg is the script. Remaining are files.
             script="$arg"
             saw_script=1
             i=$((i+1))
             while [ $i -le $# ]; do
-                args_after_script+=("${!i}")
+                files+=("${!i}")
                 i=$((i+1))
             done
             break
@@ -119,113 +122,109 @@ if [ $saw_script -eq 0 ]; then
     exec "$REAL_SED" "$@"
 fi
 
-# --- parse the script: must be a single s/PAT/REP/FLAGS command ---
-# We only handle `/` as delimiter for now. Other delimiters (|, #, etc.) fallback.
-#
-# This parser is deliberately narrow. A general sed-script parser is the whole problem
-# we're trying to avoid. We accept patterns the form:
-#     s/PAT/REP/[flags]
-# with backslash-escapes inside PAT and REP allowed.
+# If we saw -i with a non-empty backup extension sandwiched between flags,
+# we already fell through above. After `-i`, the next arg that's a backup
+# ext (e.g. ".bak") would look like a positional and become the script.
+# Reject if script happens to look like a backup extension (starts with .
+# and has no delimiter):
+case "$script" in
+    s/*) : ;;
+    *)   exec "$REAL_SED" "$@" ;;
+esac
 
-if [[ "$script" != s/* ]]; then
-    exec "$REAL_SED" "$@"
-fi
+# ---- parse the script: must be s/PAT/REP/FLAGS, `/` delimiter only ----
+body="${script#s/}"
 
-# Strip leading "s/".
-body="${script:2}"
-
-# Walk the body to find the unescaped delimiter boundary between PAT and REP,
-# and between REP and FLAGS.
-parse_sed_sub() {
-    local s="$1"
-    local delim='/'
-    local pat=""
-    local rep=""
-    local flags=""
-    local phase=0   # 0: reading PAT, 1: reading REP, 2: reading FLAGS
-    local idx=0
-    local len=${#s}
-    while [ $idx -lt $len ]; do
-        local c="${s:$idx:1}"
-        if [ "$c" = "\\" ] && [ $((idx+1)) -lt $len ]; then
-            local nc="${s:$((idx+1)):1}"
-            case $phase in
-                0) pat+="\\$nc" ;;
-                1) rep+="\\$nc" ;;
-                2) return 1 ;;  # backslash in flags → unusual, fallback
-            esac
-            idx=$((idx+2))
-            continue
+# Find the unescaped `/` between PAT and REP, and between REP and FLAGS.
+# Pure-bash walk. Backslash-escapes are preserved in pat/rep strings.
+pat=""
+rep=""
+flags=""
+phase=0
+idx=0
+len=${#body}
+parse_ok=1
+while [ $idx -lt $len ]; do
+    c="${body:$idx:1}"
+    if [ "$c" = "\\" ] && [ $((idx+1)) -lt $len ]; then
+        nc="${body:$((idx+1)):1}"
+        if [ $phase -eq 0 ]; then
+            pat+="\\$nc"
+        elif [ $phase -eq 1 ]; then
+            rep+="\\$nc"
+        else
+            parse_ok=0
+            break
         fi
-        if [ "$c" = "$delim" ]; then
-            phase=$((phase+1))
-            if [ $phase -gt 2 ]; then
-                return 1
-            fi
-            idx=$((idx+1))
-            continue
-        fi
-        case $phase in
-            0) pat+="$c" ;;
-            1) rep+="$c" ;;
-            2) flags+="$c" ;;
-        esac
-        idx=$((idx+1))
-    done
-    # Must have completed at least phase 2 start (two delimiters consumed).
-    if [ $phase -lt 2 ]; then
-        return 1
+        idx=$((idx+2))
+        continue
     fi
-    printf '%s\n%s\n%s\n' "$pat" "$rep" "$flags"
-}
+    if [ "$c" = "/" ]; then
+        phase=$((phase+1))
+        if [ $phase -gt 2 ]; then
+            parse_ok=0
+            break
+        fi
+        idx=$((idx+1))
+        continue
+    fi
+    if [ $phase -eq 0 ]; then
+        pat+="$c"
+    elif [ $phase -eq 1 ]; then
+        rep+="$c"
+    else
+        flags+="$c"
+    fi
+    idx=$((idx+1))
+done
 
-parsed="$(parse_sed_sub "$body")" || {
-    exec "$REAL_SED" "$@"
-}
-
-pattern="$(echo "$parsed" | sed -n '1p')"
-replacement="$(echo "$parsed" | sed -n '2p')"
-flags="$(echo "$parsed" | sed -n '3p')"
-
-# Accepted flags: combinations of {g, i}. Anything else (p, w, m, M, numeric, etc.)
-# means "fallback".
-if ! [[ "$flags" =~ ^[gi]*$ ]]; then
+if [ $parse_ok -eq 0 ] || [ $phase -lt 2 ]; then
     exec "$REAL_SED" "$@"
 fi
 
-# Without /g, sed replaces only the first occurrence per line; sd always replaces
-# all matches. That's a semantic divergence we can't mask, so fallback.
-if [[ "$flags" != *g* ]]; then
+# ---- validate the fast-path invariants ----
+
+# Flags must be exactly "g".
+if [ "$flags" != "g" ]; then
     exec "$REAL_SED" "$@"
 fi
 
-# Build the sd invocation.
-sd_args=()
-
-if [[ "$flags" == *i* ]]; then
-    # Case-insensitive: wrap the pattern with the PCRE inline flag.
-    # sd uses Rust's regex crate, which supports (?i).
-    pattern="(?i)$pattern"
+# Pattern non-empty.
+if [ -z "$pat" ]; then
+    exec "$REAL_SED" "$@"
 fi
 
-sd_args+=("$pattern" "$replacement")
+# Pattern doesn't start with '-'.
+case "$pat" in
+    -*) exec "$REAL_SED" "$@" ;;
+esac
 
-if [ "$in_place" -eq 1 ]; then
-    # In-place mode: pass files through to sd, which mutates them in place.
-    if [ ${#args_after_script[@]} -eq 0 ]; then
-        # sed -i without files reads nothing. Behave like real sed and exit.
+# Pattern contains no regex metacharacters.
+# Metachars that could mean "regex" to sd (or either sed dialect): . * + ? ( ) [ ] { } | ^ $ \
+case "$pat" in
+    *[.\*\+\?\(\)\[\]\{\}\|\^\$\\]*) exec "$REAL_SED" "$@" ;;
+esac
+
+# Replacement contains no sed metacharacters: '&' (whole match) or any '\' sequence.
+case "$rep" in
+    *\&*) exec "$REAL_SED" "$@" ;;
+    *\\*) exec "$REAL_SED" "$@" ;;
+esac
+
+# ---- dispatch to sd ----
+
+# In-place mode: require at least one file; sd mutates files in place.
+if [ $in_place -eq 1 ]; then
+    if [ ${#files[@]} -eq 0 ]; then
         exec "$REAL_SED" "$@"
     fi
-    exec "$SD" "${sd_args[@]}" "${args_after_script[@]}"
-else
-    # Stdout mode: sd prints to stdout when reading from stdin.
-    if [ ${#args_after_script[@]} -eq 0 ]; then
-        # Stream from stdin.
-        exec "$SD" "${sd_args[@]}"
-    elif [ ${#args_after_script[@]} -eq 1 ]; then
-        exec "$SD" "${sd_args[@]}" < "${args_after_script[0]}"
-    else
-        # Multiple input files to stdout: concatenate and stream through sd.
-        cat -- "${args_after_script[@]}" | exec "$SD" "${sd_args[@]}"
-    fi
+    exec "$SD" -F -- "$pat" "$rep" "${files[@]}"
 fi
+
+# Stdout mode: only fast-path the stdin stream. Any file argument means
+# bash-level open-errors would differ from sed's, so we hand file-to-stdout
+# cases off to real sed unchanged.
+if [ ${#files[@]} -eq 0 ]; then
+    exec "$SD" -F -- "$pat" "$rep"
+fi
+exec "$REAL_SED" "$@"

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Behavioral tests for sed-dispatch. Compares against /usr/bin/sed.
-# Pass = dispatcher produces the same output (and same side effects on files)
-#        as real sed.
+# Behavioral parity tests for sed-dispatch. Every test runs the dispatcher
+# and /usr/bin/sed on identical argv (plus identical stdin / file state)
+# and compares the full (stdout, stderr-shape, exit-status, file-effect)
+# tuple. Anything diverging is a failure.
 
 set -u
 
@@ -15,96 +16,236 @@ trap 'rm -rf "$TMPDIR"' EXIT
 pass=0
 fail=0
 
-assert_same_output() {
+check() {
     local label="$1"; shift
-    local expected="$1"; shift
-    local actual="$1"; shift
-    if [ "$expected" = "$actual" ]; then
+    local want="$1"; shift
+    local got="$1"; shift
+    if [ "$want" = "$got" ]; then
         pass=$((pass+1))
         echo "PASS: $label"
     else
         fail=$((fail+1))
         echo "FAIL: $label"
-        echo "  expected: $(printf '%q' "$expected")"
-        echo "  actual:   $(printf '%q' "$actual")"
+        echo "  want: $(printf '%q' "$want")"
+        echo "  got:  $(printf '%q' "$got")"
     fi
 }
 
-# --- Test 1: simple s/// with /g, stdout mode, file arg ---
-echo "hello world" > "$TMPDIR/in1"
-expected=$("$REAL_SED" 's/world/there/g' "$TMPDIR/in1")
-actual=$("$DISPATCH" 's/world/there/g' "$TMPDIR/in1")
-assert_same_output "sed 's/world/there/g' file" "$expected" "$actual"
+# Run a command, capture (stdout, stderr-shape, exit) as one blob.
+# stderr-shape = "err" if stderr non-empty, "" otherwise (to avoid depending on
+# specific error strings that differ between sed and sd).
+run_tuple() {
+    local stdout_file stderr_file ec
+    stdout_file="$TMPDIR/out.$$.$RANDOM"
+    stderr_file="$TMPDIR/err.$$.$RANDOM"
+    "$@" > "$stdout_file" 2> "$stderr_file"
+    ec=$?
+    local stderr_shape=""
+    [ -s "$stderr_file" ] && stderr_shape="err"
+    printf 'EC=%d\n---OUT---\n%s\n---ERR---\n%s' "$ec" "$(cat "$stdout_file")" "$stderr_shape"
+    rm -f "$stdout_file" "$stderr_file"
+}
 
-# --- Test 2: stdin ---
-expected=$(echo "foo bar baz" | "$REAL_SED" 's/bar/BAR/g')
-actual=$(echo "foo bar baz" | "$DISPATCH" 's/bar/BAR/g')
-assert_same_output "echo ... | sed 's/bar/BAR/g'" "$expected" "$actual"
+run_tuple_stdin() {
+    local input="$1"; shift
+    local stdout_file stderr_file ec
+    stdout_file="$TMPDIR/out.$$.$RANDOM"
+    stderr_file="$TMPDIR/err.$$.$RANDOM"
+    printf '%s' "$input" | "$@" > "$stdout_file" 2> "$stderr_file"
+    ec=$?
+    local stderr_shape=""
+    [ -s "$stderr_file" ] && stderr_shape="err"
+    printf 'EC=%d\n---OUT---\n%s\n---ERR---\n%s' "$ec" "$(cat "$stdout_file")" "$stderr_shape"
+    rm -f "$stdout_file" "$stderr_file"
+}
 
-# --- Test 3: -i in place ---
-echo "one two three" > "$TMPDIR/a"
-echo "one two three" > "$TMPDIR/b"
-"$REAL_SED" -i '' 's/two/TWO/g' "$TMPDIR/a"
-"$DISPATCH" -i '' 's/two/TWO/g' "$TMPDIR/b"
-assert_same_output "sed -i '' 's/two/TWO/g' file" "$(cat "$TMPDIR/a")" "$(cat "$TMPDIR/b")"
+# Run both sed and dispatch on file input, compare tuples.
+compare_stdout_file() {
+    local label="$1"; shift
+    local content="$1"; shift
+    local tmp_real="$TMPDIR/real.$RANDOM"
+    local tmp_disp="$TMPDIR/disp.$RANDOM"
+    printf '%s' "$content" > "$tmp_real"
+    printf '%s' "$content" > "$tmp_disp"
+    local want got
+    want=$(run_tuple "$REAL_SED" "$@" "$tmp_real")
+    got=$(run_tuple "$DISPATCH" "$@" "$tmp_disp")
+    check "$label" "$want" "$got"
+}
 
-# --- Test 4: -i multiple files ---
-echo "x=1" > "$TMPDIR/a1"; echo "x=1" > "$TMPDIR/a2"
-echo "x=1" > "$TMPDIR/b1"; echo "x=1" > "$TMPDIR/b2"
-"$REAL_SED" -i '' 's/x=1/x=2/g' "$TMPDIR/a1" "$TMPDIR/a2"
-"$DISPATCH" -i '' 's/x=1/x=2/g' "$TMPDIR/b1" "$TMPDIR/b2"
-assert_same_output "sed -i '' multi-file (file 1)" "$(cat "$TMPDIR/a1")" "$(cat "$TMPDIR/b1")"
-assert_same_output "sed -i '' multi-file (file 2)" "$(cat "$TMPDIR/a2")" "$(cat "$TMPDIR/b2")"
+compare_stdin() {
+    local label="$1"; shift
+    local content="$1"; shift
+    local want got
+    want=$(run_tuple_stdin "$content" "$REAL_SED" "$@")
+    got=$(run_tuple_stdin "$content" "$DISPATCH" "$@")
+    check "$label" "$want" "$got"
+}
 
-# --- Test 5: -E extended regex ---
-echo "abc123" > "$TMPDIR/e1"
-expected=$("$REAL_SED" -E 's/[a-z]+([0-9]+)/num=\1/g' "$TMPDIR/e1")
-actual=$("$DISPATCH" -E 's/[a-z]+([0-9]+)/num=$1/g' "$TMPDIR/e1")
-# Note: sd uses $1 for captures; sed uses \1. Comparing with their respective syntaxes.
-assert_same_output "sed -E 's/[a-z]+([0-9]+)/num=\\1/g' file" "$expected" "$actual"
+compare_inplace() {
+    local label="$1"; shift
+    local content="$1"; shift
+    local tmp_real="$TMPDIR/realip.$RANDOM"
+    local tmp_disp="$TMPDIR/dispip.$RANDOM"
+    printf '%s' "$content" > "$tmp_real"
+    printf '%s' "$content" > "$tmp_disp"
+    local want got
+    want=$(run_tuple "$REAL_SED" "$@" "$tmp_real"; echo "---FILE---"; cat "$tmp_real")
+    got=$(run_tuple "$DISPATCH" "$@" "$tmp_disp"; echo "---FILE---"; cat "$tmp_disp")
+    check "$label" "$want" "$got"
+}
 
-# --- Fallback tests: verify dispatcher routes to real sed when unsafe ---
+# ========== fast-path literal substitutions ==========
 
-# --- Test 6: s/// WITHOUT /g should fall back (first-per-line semantics differ) ---
-echo "aa bb aa cc" > "$TMPDIR/g1"
-expected=$("$REAL_SED" 's/aa/XX/' "$TMPDIR/g1")
-actual=$("$DISPATCH" 's/aa/XX/' "$TMPDIR/g1")
-assert_same_output "sed 's/aa/XX/' (no /g, should fall back)" "$expected" "$actual"
+compare_stdin \
+    "stdin literal s///g" \
+    $'foo bar\n' \
+    's/bar/BAR/g'
 
-# --- Test 7: address range — must fall back ---
-printf 'one\ntwo\nthree\nfour\n' > "$TMPDIR/addr"
-expected=$("$REAL_SED" '2,3d' "$TMPDIR/addr")
-actual=$("$DISPATCH" '2,3d' "$TMPDIR/addr")
-assert_same_output "sed '2,3d' (addresses, fallback)" "$expected" "$actual"
+compare_inplace \
+    "in-place (BSD ext) literal s///g" \
+    $'one two three\n' \
+    -i '' 's/two/TWO/g'
 
-# --- Test 8: non-s command — fallback ---
-expected=$("$REAL_SED" '/two/d' "$TMPDIR/addr")
-actual=$("$DISPATCH" '/two/d' "$TMPDIR/addr")
-assert_same_output "sed '/two/d' (delete, fallback)" "$expected" "$actual"
+# -E no-op on literal
+compare_inplace \
+    "-E accepted on literal in-place" \
+    $'abc\n' \
+    -E -i '' 's/abc/XYZ/g'
 
-# --- Test 9: multiple -e commands — fallback ---
-printf 'a\nb\nc\n' > "$TMPDIR/multi"
-expected=$("$REAL_SED" -e 's/a/A/g' -e 's/b/B/g' "$TMPDIR/multi")
-actual=$("$DISPATCH" -e 's/a/A/g' -e 's/b/B/g' "$TMPDIR/multi")
-assert_same_output "sed -e cmd1 -e cmd2 (multi, fallback)" "$expected" "$actual"
+# Multi-file in-place
+cp_real_a="$TMPDIR/mra"; cp_real_b="$TMPDIR/mrb"
+cp_disp_a="$TMPDIR/mda"; cp_disp_b="$TMPDIR/mdb"
+printf 'x=1\n' > "$cp_real_a"; printf 'x=1\n' > "$cp_real_b"
+printf 'x=1\n' > "$cp_disp_a"; printf 'x=1\n' > "$cp_disp_b"
+"$REAL_SED" -i '' 's/x=1/x=2/g' "$cp_real_a" "$cp_real_b"
+"$DISPATCH" -i '' 's/x=1/x=2/g' "$cp_disp_a" "$cp_disp_b"
+check "multi-file in-place (a)" "$(cat "$cp_real_a")" "$(cat "$cp_disp_a")"
+check "multi-file in-place (b)" "$(cat "$cp_real_b")" "$(cat "$cp_disp_b")"
 
-# --- Test 10: alternative delimiter — fallback ---
-echo "/usr/local/bin" > "$TMPDIR/path"
-expected=$("$REAL_SED" 's|/usr/local|/opt|g' "$TMPDIR/path")
-actual=$("$DISPATCH" 's|/usr/local|/opt|g' "$TMPDIR/path")
-assert_same_output "sed 's|…|…|g' (alt delim, fallback)" "$expected" "$actual"
+# ========== fallback cases — must produce identical tuples ==========
 
-# --- Test 11: /i flag (case-insensitive) ---
-echo "Hello HELLO hello" > "$TMPDIR/ci"
-expected=$("$REAL_SED" 's/hello/hi/gi' "$TMPDIR/ci")
-actual=$("$DISPATCH" 's/hello/hi/gi' "$TMPDIR/ci")
-assert_same_output "sed 's/hello/hi/gi' (case-insensitive)" "$expected" "$actual"
+# sed 's/…/g' file (stdout mode with file arg) — must fall back.
+compare_stdout_file \
+    "stdout mode with file arg (fallback)" \
+    $'hello world\n' \
+    's/world/there/g'
 
-# --- Test 12: special chars in pattern ---
-echo "a.b.c" > "$TMPDIR/dot"
-expected=$("$REAL_SED" 's/\./,/g' "$TMPDIR/dot")
-actual=$("$DISPATCH" 's/\./,/g' "$TMPDIR/dot")
-assert_same_output "sed 's/\\.//g' (escaped special char)" "$expected" "$actual"
+# No /g
+compare_stdin \
+    "no /g (fallback)" \
+    $'aa bb aa cc\n' \
+    's/aa/XX/'
+
+# /i case-insensitive
+compare_stdin \
+    "/gi (fallback)" \
+    $'Hello HELLO hello\n' \
+    's/hello/hi/gi'
+
+# Alt delimiter
+compare_stdin \
+    "alt delim s|…|…| (fallback)" \
+    $'/usr/local/bin\n' \
+    's|/usr/local|/opt|g'
+
+# Address range
+compare_stdin \
+    "address range 2,3d (fallback)" \
+    $'one\ntwo\nthree\nfour\n' \
+    '2,3d'
+
+# Non-s command
+compare_stdin \
+    "delete /pat/d (fallback)" \
+    $'one\ntwo\nthree\n' \
+    '/two/d'
+
+# Multiple -e
+compare_stdin \
+    "multiple -e (fallback)" \
+    $'a\nb\nc\n' \
+    -e 's/a/A/g' -e 's/b/B/g'
+
+# Regex metachar . in pattern
+compare_stdin \
+    "regex metachar . (fallback)" \
+    $'abc\naXc\n' \
+    's/a.c/Z/g'
+
+# BRE quantifier
+compare_stdin \
+    "BRE \\{2\\} (fallback)" \
+    $'aaa bb cccc\n' \
+    's/a\{2\}/X/g'
+
+# ERE quantifier
+compare_stdin \
+    "ERE a+ with -E (fallback)" \
+    $'aaa bb\n' \
+    -E 's/a+/X/g'
+
+# & in replacement
+compare_stdin \
+    "replacement & (fallback)" \
+    $'foo\n' \
+    's/foo/<&>/g'
+
+# Backref
+compare_stdin \
+    "replacement \\1 with capture (fallback)" \
+    $'abc123\n' \
+    -E 's/([a-z]+)([0-9]+)/\2\1/g'
+
+# Pattern starts with -
+compare_stdin \
+    "pattern starts with - (fallback)" \
+    $'hello -n world\n' \
+    's/-n/[flag]/g'
+
+# Empty pattern
+compare_stdin \
+    "empty pattern s//x/g (fallback)" \
+    $'foo\n' \
+    's//x/g'
+
+# -f script
+printf 's/x/Y/g\n' > "$TMPDIR/script.sed"
+compare_stdin \
+    "-f script file (fallback)" \
+    $'x x x\n' \
+    -f "$TMPDIR/script.sed"
+
+# -i with non-empty backup extension (BSD requires this style)
+printf 'alpha\n' > "$TMPDIR/bk_real"
+printf 'alpha\n' > "$TMPDIR/bk_disp"
+"$REAL_SED" -i '.bak' 's/alpha/beta/g' "$TMPDIR/bk_real"
+"$DISPATCH" -i '.bak' 's/alpha/beta/g' "$TMPDIR/bk_disp"
+check "-i '.bak' file contents" "$(cat "$TMPDIR/bk_real")" "$(cat "$TMPDIR/bk_disp")"
+check "-i '.bak' backup exists" \
+    "$([ -f "$TMPDIR/bk_real.bak" ] && echo yes || echo no)" \
+    "$([ -f "$TMPDIR/bk_disp.bak" ] && echo yes || echo no)"
+
+# ========== parity on error cases ==========
+
+# Invalid regex
+compare_stdin \
+    "invalid regex '[' (fallback, both error)" \
+    $'x\n' \
+    's/[/X/g'
+
+# Missing file
+want=$(run_tuple "$REAL_SED" 's/x/Y/g' /nonexistent/file)
+got=$(run_tuple "$DISPATCH" 's/x/Y/g' /nonexistent/file)
+check "missing file (fallback, both error)" "$want" "$got"
+
+# ========== sd missing: dispatcher must behave as pure sed ==========
+
+# Run the dispatcher itself under a PATH without sd. Dispatcher does
+# `command -v sd` at startup; if it can't find sd, it exec's real sed.
+want=$(run_tuple_stdin $'hello\n' "$REAL_SED" 's/hello/hi/g')
+got=$(PATH="/usr/bin:/bin" run_tuple_stdin $'hello\n' "$DISPATCH" 's/hello/hi/g')
+check "sd-missing fallback (PATH without sd)" "$want" "$got"
 
 echo
 echo "Results: $pass passed, $fail failed"
